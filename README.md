@@ -21,7 +21,7 @@
 
 ```bash
 pip install --upgrade --no-cache-dir unsloth "gguf>=0.10.0"
-pip install --no-deps git+https://github.com/<your-username>/heretic.git
+pip install --no-deps git+https://github.com/Torero96Dev/heretic.git
 pip install --upgrade-strategy only-if-needed pydantic-settings optuna questionary rich tomli-w py-cpuinfo langdetect immutabledict
 ```
 
