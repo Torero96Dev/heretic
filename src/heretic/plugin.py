@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+from __future__ import annotations
+
 import importlib
 import importlib.util
 import inspect
@@ -9,6 +11,7 @@ import types
 from pathlib import Path
 from types import ModuleType
 from typing import (
+    TYPE_CHECKING,
     Annotated,
     Any,
     TypeVar,
@@ -24,8 +27,10 @@ from torch import Tensor
 
 from .config import DatasetSpecification, SingleDatasetSpecification
 from .config import Settings as HereticSettings
-from .model import Model
 from .utils import Prompt, deep_merge_dicts, load_prompts
+
+if TYPE_CHECKING:
+    from .model import Model
 
 T = TypeVar("T")
 

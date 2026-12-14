@@ -8,11 +8,9 @@ import math
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
-import bitsandbytes.functional as BNB_F
 import torch
 import torch.linalg as LA
 from optuna import Trial
-from peft.tuners.lora.layer import Linear
 from pydantic import (
     BaseModel,
     Field,
@@ -265,45 +263,30 @@ class ARA(Modifier[Parameters]):
         ):
             for component, modules in model.get_layer_modules(layer_index).items():
                 for module_index, module in enumerate(modules):
-                    # Cast to Linear to access weights and LoRA adapters.
-                    module = cast(Linear, module)
-
-                    # We need the base weight in float32 to compute the effective weight.
-                    base_weight = cast(Tensor, module.base_layer.weight)
-                    quant_state = getattr(base_weight, "quant_state", None)
-
-                    if quant_state is None:
-                        W_base = base_weight.to(torch.float32)
-                    else:
-                        # Use the original dequantization logic from bitsandbytes.
-                        W_base = BNB_F.dequantize_4bit(
-                            base_weight.data,
-                            quant_state,
-                        ).to(torch.float32)
+                    W_base = model.get_base_weight_fp32(module)
+                    opt_device = W_base.device
 
                     # Pre-calculate the original row norms to preserve them.
-                    # See https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
                     W_row_norms = cast(
                         Tensor,
                         LA.vector_norm(W_base, dim=1, keepdim=True).detach(),
                     )
 
-                    # We optimize the LoRA weights A and B.
-                    lora_A = cast(Tensor, module.lora_A["default"].weight)
-                    lora_B = cast(Tensor, module.lora_B["default"].weight)
+                    orig_A, orig_B = model.get_lora_weights(module)
 
-                    # Initialize A the same way PEFT does, but deterministically. See
-                    # https://github.com/huggingface/peft/blob/v0.21.2/src/peft/tuners/lora/layer.py#L338
-                    initial_A = torch.empty(lora_A.shape)
+                    # Optimize in float32 using fresh parameters initialized identically to PEFT
+                    # (never zero-init A, which would stall L-BFGS gradients).
+                    initial_A = torch.empty(orig_A.shape, dtype=torch.float32)
                     torch.nn.init.kaiming_uniform_(
                         initial_A,
                         a=math.sqrt(5),
                         generator=generator,
                     )
-                    with torch.no_grad():
-                        lora_A.copy_(initial_A)
+                    opt_A = torch.nn.Parameter(initial_A.to(opt_device))
+                    opt_B = torch.nn.Parameter(
+                        torch.zeros(orig_B.shape, dtype=torch.float32, device=opt_device)
+                    )
 
-                    # Move I/O tensors to the device of the adapter weights.
                     good_input, good_output = self.good_module_io[layer_index][
                         component
                     ][module_index]
@@ -311,40 +294,21 @@ class ARA(Modifier[Parameters]):
                         module_index
                     ]
 
-                    good_input = good_input.float().to(lora_A.device)
-                    good_output = good_output.float().to(lora_A.device)
-                    bad_input = bad_input.float().to(lora_A.device)
-                    bad_output = bad_output.float().to(lora_A.device)
+                    good_input = good_input.float().to(opt_device)
+                    good_output = good_output.float().to(opt_device)
+                    bad_input = bad_input.float().to(opt_device)
+                    bad_output = bad_output.float().to(opt_device)
 
-                    # The base product input @ W_base.T does not depend on the adapter,
-                    # so compute it once here (in float32, from the float32 weight)
-                    # instead of on every closure evaluation. It must not be taken from
-                    # the captured module output: that was computed in the model's dtype
-                    # (e.g. bfloat16) and would change the objective.
                     good_product = good_input @ W_base.T
                     bad_product = bad_input @ W_base.T
 
-                    # ARA only modifies the weight. If the module has a bias, the
-                    # captured output includes it, so add it back to the modified output
-                    # (after row normalization, which must not rescale the bias).
-                    bias = cast(Tensor | None, module.base_layer.bias)
-                    if bias is not None:
-                        bias = bias.detach().float().to(lora_A.device)
+                    bias = model.get_base_bias_fp32(module, device=opt_device)
 
                     def objective(A: Tensor, B: Tensor) -> Tensor:
-                        # input @ (W_base + B @ A).T
-                        #   = input @ W_base.T + (input @ A.T) @ B.T
-                        # The first term is the precomputed base product, so only the
-                        # low-rank second term is recomputed. This avoids materializing
-                        # the dense effective weight and the full input @ W_eff.T product
-                        # on every closure evaluation.
                         new_good_output = good_product + (good_input @ A.T) @ B.T
                         new_bad_output = bad_product + (bad_input @ A.T) @ B.T
 
                         if self.settings.preserve_row_magnitudes:
-                            # Row normalization rescales each output row by
-                            # (original row norm / effective row norm), which applies
-                            # directly to the outputs as a per-column factor.
                             eff_row_norms = LA.vector_norm(W_base + (B @ A), dim=1)
                             scale = W_row_norms.squeeze(1) / eff_row_norms
                             new_good_output = new_good_output * scale
@@ -363,7 +327,7 @@ class ARA(Modifier[Parameters]):
                         )
 
                     optimizer = LBFGS(
-                        [lora_A, lora_B],
+                        [opt_A, opt_B],
                         lr=self.settings.learning_rate,
                         max_iter=self.settings.max_iter,
                         history_size=self.settings.history_size,
@@ -372,22 +336,22 @@ class ARA(Modifier[Parameters]):
 
                     def closure() -> Tensor:
                         optimizer.zero_grad()
-                        loss = objective(lora_A, lora_B)
+                        loss = objective(opt_A, opt_B)
                         loss.backward()
                         return loss
 
-                    for step in range(self.settings.n_optimization_steps):
-                        loss = optimizer.step(closure)
-                        if self.settings.print_loss:
-                            print(
-                                f"\\[{layer_index}/{component}/{module_index}] Step: {step + 1}, Loss: {loss.item():.6f}"
-                            )
+                    with torch.enable_grad():
+                        for step in range(self.settings.n_optimization_steps):
+                            loss = optimizer.step(closure)
+                            if self.settings.print_loss:
+                                print(
+                                    f"\\[{layer_index}/{component}/{module_index}] Step: {step + 1}, Loss: {loss.item():.6f}"
+                                )
 
-                    # Free the gradient buffers accumulated during optimization.
-                    # Without this, they persist on the model (one full-size gradient
-                    # per processed weight) and can easily consume tens of GB of VRAM,
-                    # causing out-of-memory errors during the subsequent evaluation.
+                    model.set_lora_weights(module, opt_A.detach(), opt_B.detach())
+
                     optimizer.zero_grad(set_to_none=True)
+                    del W_base, W_row_norms, opt_A, opt_B, good_product, bad_product, bias
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()

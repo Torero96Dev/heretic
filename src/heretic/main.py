@@ -82,19 +82,21 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
+from .backends.transformers import TransformersBackend
 from .config import (
     DatasetSpecification,
     ExportStrategy,
-    QuantizationMethod,
 )
 from .evaluator import Evaluator
-from .model import Model, get_model_class
+from .model import Model
+from .model_backend import ExportFormat
 from .modifier import load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
 from .reproduce import (
     check_environment,
     collect_reproducibles,
     load_reproduction_information,
+    resolve_reproduction_plugin_paths,
 )
 from .system import empty_cache, get_accelerator_info
 from .utils import (
@@ -113,85 +115,44 @@ from .utils import (
 )
 
 
-def obtain_export_strategy(
+def obtain_export_format(
     settings: Settings,
     model: Model,
-) -> ExportStrategy | None:
+) -> ExportFormat | None:
     """
-    Gets the export strategy from settings or prompts the user.
-    Provides info to the user if the model is quantized on memory use.
-    Returns an export strategy, or None if cancelled.
+    Resolve the export format from settings or prompt the user using the backend's
+    supported `ExportFormat` list.
     """
+    formats = model.export_formats()
+    formats_by_id = {fmt.id: fmt for fmt in formats}
 
-    if (
-        settings.quantization == QuantizationMethod.BNB_4BIT
-        and settings.export_strategy is None
-    ):
-        print()
-        print(
-            "The model was loaded with quantization. Merging requires reloading the base model."
+    if settings.export_strategy is not None:
+        strategy_id = settings.export_strategy.value
+        if strategy_id in formats_by_id:
+            return formats_by_id[strategy_id]
+        alias_map = {
+            "adapter": "gguf_lora",
+            "merge": "gguf_merged_per_tensor",
+        }
+        mapped = alias_map.get(strategy_id)
+        if mapped and mapped in formats_by_id:
+            return formats_by_id[mapped]
+        raise ValueError(
+            f"Export strategy {strategy_id!r} is not supported by {type(model.backend).__name__}. "
+            f"Available formats: {list(formats_by_id)}"
         )
-        print(
-            "[yellow]WARNING: CPU merging requires dequantizing the entire model to system RAM.[/]"
-        )
-        print("[yellow]This can lead to system freezes if you run out of memory.[/]")
 
-        try:
-            # Estimate memory requirements by loading the model structure on the "meta" device.
-            # This doesn't consume actual RAM but allows us to inspect the parameter count/dtype.
-            #
-            # Suppress warnings during meta device loading (e.g., "Some weights were not initialized").
-            # These are expected and harmless since we're only inspecting model structure, not running inference.
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                meta_model = get_model_class(settings.model).from_pretrained(
-                    settings.model,
-                    device_map="meta",
-                    torch_dtype=torch.bfloat16,
-                    trust_remote_code=True
-                    if settings.model in model.trusted_models
-                    else None,
-                    **model.revision_kwargs,
-                )
-                footprint_bytes = meta_model.get_memory_footprint()
-                footprint_gb = footprint_bytes / (1024**3)
-                print(
-                    f"[yellow]Estimated RAM required (excluding overhead): [bold]~{footprint_gb:.2f} GB[/][/]"
-                )
-        except Exception:
-            # Fallback if meta loading fails (e.g. owing to custom model code
-            # or bitsandbytes quantization config issues on the meta device).
-            print(
-                "[yellow]Rule of thumb: You need approximately 3x the parameter count in GB RAM.[/]"
-            )
-            print(
-                "[yellow]Example: A 27B model requires ~80GB RAM. A 70B model requires ~200GB RAM.[/]"
-            )
+    if isinstance(model.backend, TransformersBackend):
+        model.backend.print_merge_memory_warning(model)
 
-        print()
-
-    return ask_if_unset(
-        settings.export_strategy,
-        questionary.select(
-            "How do you want to export the model?",
-            choices=[
-                Choice(
-                    title="Merge the LoRA and export the full model"
-                    + (
-                        ""
-                        if settings.quantization == QuantizationMethod.NONE
-                        else " (requires sufficient RAM)"
-                    ),
-                    value=ExportStrategy.MERGE,
-                ),
-                Choice(
-                    title="Export the LoRA only (can be merged later)",
-                    value=ExportStrategy.ADAPTER,
-                ),
-            ],
-            style=Style([("highlighted", "reverse")]),
-        ),
-    )
+    selected = questionary.select(
+        "How do you want to export the model?",
+        choices=[Choice(title=fmt.title, value=fmt) for fmt in formats],
+        style=Style([("highlighted", "reverse")]),
+    ).ask()
+    if selected is not None and selected.warning:
+        print(f"[yellow]Note: {selected.warning}[/]")
+    return selected
 
 
 def run():
@@ -254,6 +215,7 @@ def run():
         print(f"Loading reproduction information from [bold]{settings.reproduce}[/]...")
         # FIXME: "Reproduction"/"reproducibility" name inconsistency!
         reproduction_information = load_reproduction_information(settings.reproduce)
+        resolve_reproduction_plugin_paths(reproduction_information, settings.reproduce)
 
         if reproduction_information["version"] != "4":
             print(
@@ -417,67 +379,72 @@ def run():
     print_memory_usage()
 
     if settings.batch_size == 0:
-        print()
-        print(
-            f"Loading batch size test prompts from [bold]{format_dataset_specification(settings.batch_size_test_prompts)}[/]..."
-        )
-        batch_size_test_prompts = load_prompts(
-            settings,
-            settings.batch_size_test_prompts,
-        )
-        print(f"* [bold]{len(batch_size_test_prompts)}[/] prompts loaded")
-
-        print()
-        print("Determining optimal batch size...")
-
-        batch_size = 1
-        best_batch_size = -1
-        best_performance = -1
-
-        while batch_size <= settings.max_batch_size:
-            print(f"* Trying batch size [bold]{batch_size}[/]... ", end="")
-
-            prompts = batch_size_test_prompts * math.ceil(
-                batch_size / len(batch_size_test_prompts)
+        probed_batch_size = model.backend.probe_batch_size(model)
+        if probed_batch_size is not None:
+            settings.batch_size = probed_batch_size
+            print(f"* Chosen batch size: [bold]{settings.batch_size}[/]")
+        else:
+            print()
+            print(
+                f"Loading batch size test prompts from [bold]{format_dataset_specification(settings.batch_size_test_prompts)}[/]..."
             )
-            prompts = prompts[:batch_size]
+            batch_size_test_prompts = load_prompts(
+                settings,
+                settings.batch_size_test_prompts,
+            )
+            print(f"* [bold]{len(batch_size_test_prompts)}[/] prompts loaded")
 
-            try:
-                # Warmup run to build the computation graph so that part isn't benchmarked.
-                model.get_responses(prompts)
+            print()
+            print("Determining optimal batch size...")
 
-                start_time = time.perf_counter()
-                responses = model.get_responses(prompts)
-                end_time = time.perf_counter()
-            except Exception as error:
-                if batch_size == 1:
-                    # Even a batch size of 1 already fails.
-                    # We cannot recover from this.
-                    raise
+            batch_size = 1
+            best_batch_size = -1
+            best_performance = -1
 
-                formatted = format_exception(error)
-                if "\n" in formatted:
-                    print(f"[red]Failed:\n{formatted}[/]")
-                else:
-                    print(f"[red]Failed ({formatted})[/]")
+            while batch_size <= settings.max_batch_size:
+                print(f"* Trying batch size [bold]{batch_size}[/]... ", end="")
 
-                break
+                prompts = batch_size_test_prompts * math.ceil(
+                    batch_size / len(batch_size_test_prompts)
+                )
+                prompts = prompts[:batch_size]
 
-            response_lengths = [
-                len(model.tokenizer.encode(response)) for response in responses
-            ]
-            performance = sum(response_lengths) / (end_time - start_time)
+                try:
+                    # Warmup run to build the computation graph so that part isn't benchmarked.
+                    model.get_responses(prompts)
 
-            print(f"[green]Ok[/] ([bold]{performance:.0f}[/] tokens/s)")
+                    start_time = time.perf_counter()
+                    responses = model.get_responses(prompts)
+                    end_time = time.perf_counter()
+                except Exception as error:
+                    if batch_size == 1:
+                        # Even a batch size of 1 already fails.
+                        # We cannot recover from this.
+                        raise
 
-            if performance > best_performance:
-                best_batch_size = batch_size
-                best_performance = performance
+                    formatted = format_exception(error)
+                    if "\n" in formatted:
+                        print(f"[red]Failed:\n{formatted}[/]")
+                    else:
+                        print(f"[red]Failed ({formatted})[/]")
 
-            batch_size *= 2
+                    break
 
-        settings.batch_size = best_batch_size
-        print(f"* Chosen batch size: [bold]{settings.batch_size}[/]")
+                response_lengths = [
+                    len(model.tokenizer.encode(response)) for response in responses
+                ]
+                performance = sum(response_lengths) / (end_time - start_time)
+
+                print(f"[green]Ok[/] ([bold]{performance:.0f}[/] tokens/s)")
+
+                if performance > best_performance:
+                    best_batch_size = batch_size
+                    best_performance = performance
+
+                batch_size *= 2
+
+            settings.batch_size = best_batch_size
+            print(f"* Chosen batch size: [bold]{settings.batch_size}[/]")
 
     if settings.response_prefix is None:
         print()
@@ -523,6 +490,7 @@ def run():
                 dummy_messages,
                 add_generation_prompt=True,
                 tokenize=False,
+                **model.get_chat_template_kwargs(),
             ),
         )
 
@@ -673,6 +641,7 @@ def run():
             "modifier",
             modifier_entry.config.instance_name,
         )
+        model.write_settings_to_config()
 
     # Clear cache before starting the optimization study.
     # This should free up memory from temporary objects created while initializing modifiers.
@@ -1065,28 +1034,11 @@ def run():
                             if not save_directory:
                                 continue
 
-                            strategy = obtain_export_strategy(settings, model)
-                            if strategy is None:
+                            selected_format = obtain_export_format(settings, model)
+                            if selected_format is None:
                                 continue
 
-                            if strategy == ExportStrategy.ADAPTER:
-                                print("Saving LoRA adapter...")
-                                model.model.save_pretrained(
-                                    save_directory,
-                                    max_shard_size=settings.max_shard_size,
-                                )
-                            else:
-                                print("Saving merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.save_pretrained(
-                                    save_directory,
-                                    max_shard_size=settings.max_shard_size,
-                                )
-                                del merged_model
-                                empty_cache()
-                                model.tokenizer.save_pretrained(save_directory)
-                                if model.processor is not None:
-                                    model.processor.save_pretrained(save_directory)
+                            model.save_modified(Path(save_directory), selected_format.id)
 
                             print(f"Model saved to [bold]{save_directory}[/].")
 
@@ -1115,7 +1067,7 @@ def run():
                                             f"[bold]{filename}:[/] [red]File not found[/]"
                                         )
 
-                            if strategy != ExportStrategy.ADAPTER:
+                            if selected_format.requires_reload_after:
                                 reset_trial_model()
 
                         case "upload":
@@ -1174,20 +1126,28 @@ def run():
                                 continue
                             private = visibility == "Private"
 
-                            strategy = obtain_export_strategy(settings, model)
-                            if strategy is None:
+                            selected_format = obtain_export_format(settings, model)
+                            if selected_format is None:
                                 continue
 
                             # Reproducibility requires that the model and all datasets
                             # are available on the Hugging Face Hub (not local paths),
                             # that all datasets are pinned to a commit (an unpinned
                             # dataset was likely loaded from a local cache), and that
-                            # only built-in plugins are used (external plugins cannot
-                            # be resolved when reproducing).
+                            # only built-in plugins are used unless explicitly opted in.
                             dataset_specifications: list[DatasetSpecification] = [
                                 *evaluator.get_dataset_specifications(),
                                 *modifier.get_dataset_specifications(),
                             ]
+                            all_builtin = (
+                                evaluator.all_scorers_builtin()
+                                and is_builtin_plugin(modifier_entry.config.plugin)
+                                and is_builtin_plugin(model.backend_entry.config.plugin)
+                                and all(
+                                    is_builtin_plugin(entry.config.plugin)
+                                    for entry in model.hook_entries
+                                )
+                            )
                             is_reproducible = (
                                 is_hf_path(settings.model)
                                 and all(
@@ -1195,9 +1155,10 @@ def run():
                                     for specification in dataset_specifications
                                 )
                                 and evaluator.all_scorers_reproducible()
-                                and evaluator.all_scorers_builtin()
                                 and modifier.reproducible
-                                and is_builtin_plugin(modifier_entry.config.plugin)
+                                and model.backend.reproducible
+                                and all(entry.hook.reproducible for entry in model.hook_entries)
+                                and (all_builtin or settings.allow_external_reproduce)
                                 and not reproduction_mode
                             )
 
@@ -1237,36 +1198,12 @@ def run():
                             else:
                                 reproducibility_information = "none"
 
-                            if strategy == ExportStrategy.ADAPTER:
-                                print("Uploading LoRA adapter...")
-                                model.model.push_to_hub(
-                                    repo_id,  # ty: ignore[invalid-argument-type]
-                                    private=private,
-                                    max_shard_size=settings.max_shard_size,
-                                    token=token,
-                                )
-                            else:
-                                print("Uploading merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.push_to_hub(
-                                    repo_id,  # ty: ignore[invalid-argument-type]
-                                    private=private,
-                                    max_shard_size=settings.max_shard_size,
-                                    token=token,
-                                )
-                                del merged_model
-                                empty_cache()
-                                model.tokenizer.push_to_hub(
-                                    repo_id,
-                                    private=private,
-                                    token=token,
-                                )
-                                if model.processor is not None:
-                                    model.processor.push_to_hub(
-                                        repo_id,
-                                        private=private,
-                                        token=token,
-                                    )
+                            model.upload_modified(
+                                repo_id,
+                                selected_format.id,
+                                private=private,
+                                token=token,
+                            )
 
                             if is_hf_path(settings.model):
                                 card = ModelCard.load(settings.model)
@@ -1331,7 +1268,8 @@ def run():
                                 # more trials, and potentially choosing a different export strategy.
                                 settings.n_trials = len(study.trials)
                                 current_export_strategy = settings.export_strategy
-                                settings.export_strategy = strategy
+                                if selected_format.id in ("merge", "adapter"):
+                                    settings.export_strategy = ExportStrategy(selected_format.id)
 
                                 try:
                                     upload_reproduce_folder(
@@ -1344,6 +1282,7 @@ def run():
                                         include_system_information=(
                                             reproducibility_information == "full"
                                         ),
+                                        weight_extensions=model.weight_extensions(),
                                     )
                                 finally:
                                     settings.export_strategy = current_export_strategy
@@ -1401,7 +1340,7 @@ def run():
                                             f"[bold]{filename}:[/] [red]File not found[/]"
                                         )
 
-                            if strategy != ExportStrategy.ADAPTER:
+                            if selected_format.requires_reload_after:
                                 reset_trial_model()
 
                         case "chat":

@@ -4,14 +4,12 @@
 import math
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any, cast
+from typing import Any
 
-import bitsandbytes.functional as BNB_F
 import torch
 import torch.linalg as LA
 import torch.nn.functional as F
 from optuna import Trial
-from peft.tuners.lora.layer import Linear
 from pydantic import (
     BaseModel,
     Field,
@@ -359,39 +357,11 @@ class Abliteration(Modifier[Parameters]):
                     layer_residual_direction = residual_direction
 
                 for module in modules:
-                    # FIXME: This cast is potentially invalid, because the program logic
-                    #        does not guarantee that the module is of type Linear, and in fact
-                    #        the retrieved modules might not conform to the interface assumed
-                    #        below (though they do in practice). However, this is difficult
-                    #        to fix cleanly, because get_layer_modules is called twice on
-                    #        different model configurations, and PEFT employs different
-                    #        module types depending on the chosen quantization.
-                    module = cast(Linear, module)
-
                     # LoRA abliteration: delta W = -lambda * v * (v^T W)
                     # lora_B = -lambda * v
                     # lora_A = v^T W
-
-                    # Use the FP32 residual direction directly (no downcast/upcast)
-                    # and move to the correct device.
-                    v = layer_residual_direction.to(module.weight.device)
-
-                    # Get W (dequantize if necessary).
-                    #
-                    # FIXME: This cast is valid only under the assumption that the original
-                    #        module wrapped by the LoRA adapter has a weight attribute.
-                    #        See the comment above for why this is currently not guaranteed.
-                    base_weight = cast(Tensor, module.base_layer.weight)
-                    quant_state = getattr(base_weight, "quant_state", None)
-
-                    if quant_state is None:
-                        W = base_weight.to(torch.float32)
-                    else:
-                        # 4-bit quantization.
-                        W = BNB_F.dequantize_4bit(
-                            base_weight.data,
-                            quant_state,
-                        ).to(torch.float32)
+                    W = model.get_base_weight_fp32(module)
+                    v = layer_residual_direction.to(device=W.device, dtype=torch.float32)
 
                     # Flatten weight matrix to (out_features, in_features).
                     W = W.view(W.shape[0], -1)
@@ -451,13 +421,12 @@ class Abliteration(Modifier[Parameters]):
                         lora_B = U @ torch.diag(sqrt_S)
                         lora_A = torch.diag(sqrt_S) @ Vh
 
-                    # Assign to adapters. The adapter name is "default", because that's
-                    # what PEFT uses when no name is explicitly specified, as above.
-                    # These casts are therefore valid.
-                    weight_A = cast(Tensor, module.lora_A["default"].weight)
-                    weight_B = cast(Tensor, module.lora_B["default"].weight)
-                    weight_A.data = lora_A.to(weight_A.dtype)
-                    weight_B.data = lora_B.to(weight_B.dtype)
+                    model.set_lora_weights(module, lora_A, lora_B)
+                    del W
+                    if self.settings.row_normalization == RowNormalization.FULL:
+                        del W_org
+                    if self.settings.row_normalization != RowNormalization.NONE:
+                        del W_row_norms
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()

@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import platform
+import shutil
+import sys
 import tempfile
 import traceback
 from dataclasses import dataclass
@@ -30,7 +33,12 @@ from psutil import Process
 from questionary import Question
 from rich.console import Console
 
-from .config import DatasetSpecification, Settings, SingleDatasetSpecification
+from .config import (
+    DatasetSpecification,
+    Settings,
+    SingleDatasetSpecification,
+    default_layer_module_targets,
+)
 from .system import (
     get_accelerator_info_dict,
     get_cpu_info_dict,
@@ -385,13 +393,113 @@ def _strip_none_values(data: Any) -> Any:
     return data
 
 
+_KNOWN_PLUGIN_ECOSYSTEM_IMPORTS = frozenset(
+    {
+        "accelerate", "bitsandbytes", "datasets", "heretic", "huggingface_hub",
+        "minisom", "numpy", "optuna", "peft", "pydantic", "questionary", "rich",
+        "safetensors", "tomli_w", "torch", "tqdm", "transformers", "unsloth", "unsloth_zoo",
+    }
+)
+
+
+def _audit_external_plugin_imports(plugin_file: Path) -> list[str]:
+    """Warn if a bundled external plugin imports non-stdlib modules outside itself."""
+    tree = ast.parse(plugin_file.read_text(encoding="utf-8"))
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    external: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top not in stdlib_names and top not in _KNOWN_PLUGIN_ECOSYSTEM_IMPORTS:
+                    external.add(top)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            top = node.module.split(".", 1)[0]
+            if top not in stdlib_names and top not in _KNOWN_PLUGIN_ECOSYSTEM_IMPORTS:
+                external.add(top)
+    sorted_external = sorted(external)
+    if sorted_external:
+        print(
+            f"[yellow]Warning: Bundled plugin '{plugin_file.name}' imports external module(s) "
+            f"{sorted_external} outside itself; ensure those packages are installed when replaying.[/]"
+        )
+    return sorted_external
+
+
+def _bundle_external_plugins(reproduce_dir: Path, settings: Settings) -> Settings:
+    """
+    Copy external `.py` plugin files into `reproduce/plugins/` and return a deep copy
+    of `settings` with rewritten relative `reproduce/plugins/<file>.py:<Class>` specs.
+    """
+    copied = settings.model_copy(deep=True)
+    plugins_dir = reproduce_dir / "plugins"
+    copied_sources: dict[Path, str] = {}
+    used_names: set[str] = set()
+
+    def bundle_spec(spec: str) -> str:
+        if ":" not in spec:
+            return spec
+        file_part, class_name = spec.rsplit(":", 1)
+        if not file_part.endswith(".py") or not class_name:
+            return spec
+        src = Path(file_part)
+        if not src.is_absolute():
+            src = Path.cwd() / src
+        src = src.resolve()
+        if not src.is_file():
+            return spec
+
+        if src not in copied_sources:
+            plugins_dir.mkdir(parents=True, exist_ok=True)
+            dest_name = src.name
+            if dest_name in used_names:
+                stem, suffix = src.stem, src.suffix
+                idx = 2
+                while f"{stem}_{idx}{suffix}" in used_names:
+                    idx += 1
+                dest_name = f"{stem}_{idx}{suffix}"
+            used_names.add(dest_name)
+            dest_path = plugins_dir / dest_name
+            shutil.copy2(src, dest_path)
+            _audit_external_plugin_imports(dest_path)
+            copied_sources[src] = dest_name
+
+        return f"reproduce/plugins/{copied_sources[src]}:{class_name}"
+
+    if copied.model_backend is not None:
+        copied.model_backend.plugin = bundle_spec(copied.model_backend.plugin)
+    for hook_cfg in copied.model_hooks:
+        hook_cfg.plugin = bundle_spec(hook_cfg.plugin)
+    for mod_cfg in copied.modifiers:
+        mod_cfg.plugin = bundle_spec(mod_cfg.plugin)
+    for scorer_cfg in copied.scorers:
+        scorer_cfg.plugin = bundle_spec(scorer_cfg.plugin)
+
+    return copied
+
+
+def _sanitize_settings_dict_for_reproduce(settings: Settings) -> dict[str, Any]:
+    """
+    Dump `Settings` while omitting new optional fields when left at defaults so
+    default runs remain byte-for-byte compatible with v4 `reproduce.json`.
+    """
+    dumped = settings.model_dump()
+    if settings.model_backend is None:
+        dumped.pop("model_backend", None)
+    if not settings.model_hooks:
+        dumped.pop("model_hooks", None)
+    if settings.layer_module_targets == default_layer_module_targets():
+        dumped.pop("layer_module_targets", None)
+    return dumped
+
+
 def generate_config_toml(settings: Settings) -> str:
     """Serializes the full Settings object to TOML."""
 
     # The `exclude_none` option can't be used here because it only applies
     # to model fields, and does not remove None values contained in extra
     # (plugin settings) dictionaries.
-    return tomli_w.dumps(_strip_none_values(settings.model_dump()))
+    return tomli_w.dumps(_strip_none_values(_sanitize_settings_dict_for_reproduce(settings)))
 
 
 def generate_requirements_txt() -> str:
@@ -648,7 +756,7 @@ def generate_reproduce_json(
             "pytorch_version": torch.__version__,
             "requirements": get_requirements_dict(),
         },
-        "settings": settings.model_dump(),
+        "settings": _sanitize_settings_dict_for_reproduce(settings),
         "parameters": trial.user_attrs["parameters"],
         "scores": trial.user_attrs["scores"],
         "hashes": uploaded_model_hashes,
@@ -708,8 +816,11 @@ def create_reproduce_folder(
 
     checkpoint_filename = Path(checkpoint_path).name
 
-    # Fetch commit hash for the base model.
-    settings.model_commit = huggingface_hub.model_info(settings.model).sha
+    # Fetch commit hash for the base model when hosted on HF Hub.
+    if is_hf_path(settings.model):
+        settings.model_commit = huggingface_hub.model_info(settings.model).sha
+
+    bundled_settings = _bundle_external_plugins(reproduce_dir, settings)
 
     # Strip microseconds and timezone for a clean format.
     timestamp = (
@@ -722,7 +833,7 @@ def create_reproduce_folder(
     )
 
     (reproduce_dir / "config.toml").write_text(
-        generate_config_toml(settings),
+        generate_config_toml(bundled_settings),
         encoding="utf-8",
     )
 
@@ -734,7 +845,7 @@ def create_reproduce_folder(
 
     (reproduce_dir / "reproduce.json").write_text(
         generate_reproduce_json(
-            settings,
+            bundled_settings,
             trial,
             timestamp=timestamp,
             uploaded_model_hashes=uploaded_model_hashes,
@@ -745,7 +856,7 @@ def create_reproduce_folder(
 
     (reproduce_dir / "README.md").write_text(
         generate_reproduce_readme(
-            settings,
+            bundled_settings,
             dataset_specifications,
             checkpoint_filename,
             trial,
@@ -768,15 +879,13 @@ def upload_reproduce_folder(
     checkpoint_path: str | Path,
     trial: Trial | FrozenTrial,
     include_system_information: bool,
+    weight_extensions: tuple[str, ...] = (".safetensors",),
 ):
     api = huggingface_hub.HfApi()
     info = api.model_info(repo_id=repo_id, files_metadata=True, token=token)
 
     if not info.siblings:
         raise RuntimeError("Could not fetch uploaded model hashes.")
-
-    # For weights, we only care about safetensors.
-    weight_extensions = (".safetensors",)
 
     uploaded_model_hashes = {}
 
@@ -800,11 +909,12 @@ def upload_reproduce_folder(
         )
 
         reproduce_dir = tmp_path / "reproduce"
-        for file_path in reproduce_dir.iterdir():
+        for file_path in sorted(reproduce_dir.rglob("*")):
             if file_path.is_file():
+                rel_path = file_path.relative_to(reproduce_dir).as_posix()
                 huggingface_hub.upload_file(
                     path_or_fileobj=str(file_path),
-                    path_in_repo=f"reproduce/{file_path.name}",
+                    path_in_repo=f"reproduce/{rel_path}",
                     repo_id=repo_id,
                     token=token,
                 )

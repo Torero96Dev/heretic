@@ -128,6 +128,55 @@ def load_reproduction_information(path: str) -> dict[str, Any]:
     return json.loads(json_str)
 
 
+def resolve_reproduction_plugin_paths(
+    reproduction_information: dict[str, Any],
+    reproduce_source: str,
+) -> None:
+    """
+    Resolve relative external `.py:Class` plugin paths inside `reproduction_information["settings"]`
+    relative to the `reproduce.json` location (supporting `reproduce/plugins/<file>.py:<Class>`
+    whether invoked from the bundle root or inside `reproduce/`).
+    """
+    if reproduce_source.lower().startswith(("http://", "https://")):
+        return
+
+    settings_dict = reproduction_information.get("settings")
+    if not isinstance(settings_dict, dict):
+        return
+
+    reproduce_dir = Path(reproduce_source).resolve().parent
+    search_roots = [Path.cwd(), reproduce_dir, reproduce_dir.parent]
+
+    def resolve_spec(spec: Any) -> Any:
+        if not isinstance(spec, str) or ":" not in spec:
+            return spec
+        file_part, class_name = spec.rsplit(":", 1)
+        if not file_part.endswith(".py") or not class_name:
+            return spec
+        raw_path = Path(file_part)
+        if raw_path.is_file():
+            return spec
+        for root in search_roots:
+            candidate = (root / raw_path).resolve()
+            if candidate.is_file():
+                return f"{candidate}:{class_name}"
+        bundled_candidate = (reproduce_dir / "plugins" / raw_path.name).resolve()
+        if bundled_candidate.is_file():
+            return f"{bundled_candidate}:{class_name}"
+        return spec
+
+    backend_cfg = settings_dict.get("model_backend")
+    if isinstance(backend_cfg, dict) and "plugin" in backend_cfg:
+        backend_cfg["plugin"] = resolve_spec(backend_cfg["plugin"])
+
+    for list_key in ("model_hooks", "modifiers", "scorers"):
+        entries = settings_dict.get(list_key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and "plugin" in entry:
+                    entry["plugin"] = resolve_spec(entry["plugin"])
+
+
 class MismatchSeverity(IntEnum):
     LOW = 1
     MEDIUM = 2
