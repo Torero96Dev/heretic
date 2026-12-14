@@ -642,14 +642,15 @@ class UnslothBackendGGUFAndSafetensorsTests(unittest.TestCase):
                 self.assertEqual(from_calls[0]["offload_layers"], 0)
                 self.assertEqual(os.environ.get("UNSLOTH_GGUF_LORA_INT8"), "0")
 
-                # Non-offloaded GGUF apply_lora uses use_gradient_checkpointing=False
+                # Non-offloaded GGUF apply_lora uses use_gradient_checkpointing=False and still passes
+                # finetune_vision_layers=True for qualified dotted targets (e.g. Gemma 4 GGUF).
                 backend_none.apply_lora(
                     wrapper,
                     lora_rank=4,
                     target_modules=["model.layers.0.self_attn.o_proj"],
                 )
                 self.assertEqual(peft_calls[0]["use_gradient_checkpointing"], False)
-                self.assertNotIn("finetune_vision_layers", peft_calls[0])
+                self.assertEqual(peft_calls[0]["finetune_vision_layers"], True)
 
                 # 3. Offloaded GGUF apply_lora passes finetune_vision_layers=True (dotted targets)
                 #    and use_gradient_checkpointing="unsloth"

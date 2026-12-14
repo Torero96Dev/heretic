@@ -338,8 +338,9 @@ class UnslothBackend(ModelBackend):
                 # install_block_swap() raises ValueError when use_gradient_checkpointing=False.
                 "use_gradient_checkpointing": "unsloth" if self._is_offloading() else False,
             }
-            if is_qualified and self._is_offloading():
-                # Prevent llama.py -> vision.py from routing qualified dotted paths through get_peft_regex().
+            if is_qualified:
+                # Prevent llama.py -> vision.py from routing qualified dotted paths through get_peft_regex()
+                # (applies to both BlockSwap offloading and unified/multimodal GGUFs like Gemma 4).
                 gguf_peft_kwargs["finetune_vision_layers"] = True
             peft_model = FastLanguageModel.get_peft_model(
                 model_wrapper.model,
