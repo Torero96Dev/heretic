@@ -1,4 +1,57 @@
-# THIS REPOSITORY HAS BEEN ARCHIVED. See https://github.com/p-e-w/heretic/issues/601 for more information.
+> [!NOTE]
+> **Personal Fork of [`p-e-w/heretic`](https://github.com/p-e-w/heretic)** (branched from archived `cd315cb` / `2.2.0.dev0`, licensed `AGPL-3.0-or-later`).
+> Preserves full backward compatibility with stock `config.toml` and `reproduce.json` v4 while adding pluggable model backends, architecture hooks, and Unsloth GGUF / BlockSwap / `FastModel` support.
+
+## What This Fork Adds
+
+- **Two Orthogonal Plugin Slots** (configured in `config.toml`, no monkey-patching):
+  - **`model_backend` (`ModelBackend`):** Swaps model loading, quantization, single-layer FP32 weight dequantization, LoRA attachment, and export formats. Defaults to built-in `TransformersBackend` (Hugging Face + optional `bnb_4bit`).
+  - **`model_hooks` (`ModelHook`):** Composes architecture-specific behavior (custom layer discovery, `chat_template_kwargs`, residual transforms, recurrent/hybrid quirks) with *any* backend.
+- **Unified `UnslothBackend` (`heretic.backends.unsloth.UnslothBackend`):**
+  - **Packed GGUF mode (`gguf_file` set):** Loads quantized `.gguf` checkpoints directly via `FastLanguageModel(..., gguf_packed=True)` with optional RAM/SSD **BlockSwap** (`offload_layers`), 3D MoE expert safety guards, `gguf_lora` export (`llama.cpp --lora`), and streamed per-tensor GGUF merge (`gguf_merged_per_tensor`, refusing 16-bit fallback unless opted in).
+  - **Safetensors / VLM mode (`gguf_file` unset):** Loads 4-bit or native-dtype checkpoints via `FastModel.from_pretrained(...)` with automatic VLM `processor`/`tokenizer` unwrapping, optional `UNSLOTH_MOE_BACKEND` selection, and `peft_safetensors` / `gguf_lora` / `merged_16bit` / `gguf_quantized` exports.
+- **Adopted Upstream PRs:**
+  - `p-e-w/heretic#515` — Configurable `[layer_module_targets]` in TOML.
+  - `p-e-w/heretic#600` — 2D flattened MoE shared-expert activation capture & `chat_template_kwargs()`.
+- **Portable `reproduce/` Bundling:** Automatically copies external `.py` backend/hook/modifier plugins into `reproduce/plugins/`, warns on external imports, and resolves relative paths during `heretic --reproduce`.
+
+### Installing with `UnslothBackend`
+
+`unsloth` is intentionally lazy-imported and not pinned in `pyproject.toml` so it never conflicts with Colab/Kaggle CUDA wheels. Install `unsloth` first, then this fork with `--no-deps`:
+
+```bash
+pip install --upgrade --no-cache-dir unsloth "gguf>=0.10.0"
+pip install --no-deps git+https://github.com/<your-username>/heretic.git
+pip install --upgrade-strategy only-if-needed pydantic-settings optuna questionary rich tomli-w py-cpuinfo langdetect immutabledict
+```
+
+### Quick `config.toml` Examples
+
+**Packed GGUF with BlockSwap offloading:**
+```toml
+model = "unsloth/Qwen2.5-3B-Instruct-GGUF"
+model_backend = { plugin = "heretic.backends.unsloth.UnslothBackend" }
+
+[backend.UnslothBackend]
+gguf_file = "Qwen2.5-3B-Instruct-Q4_K_M.gguf"
+offload_layers = 14        # "auto", "none" (0), or integer layer count
+lora_export_quant = "q8_0" # exports llama.cpp --lora adapter
+allow_16bit_fallback = false
+```
+
+**Safetensors / Dynamic 4-bit `FastModel`:**
+```toml
+model = "unsloth/Qwen2.5-3B-Instruct-bnb-4bit"
+model_backend = { plugin = "heretic.backends.unsloth.UnslothBackend" }
+
+[backend.UnslothBackend]
+load_in_4bit = true
+moe_backend = "auto" # "auto", "grouped_mm", "unsloth_triton", "native_torch"
+```
+
+Rest in peace, Philipp Emanuel Weidmann (`p-e-w`), and thank you for creating Heretic. For the official community continuation, see [`Vinay-Umrethe/heretic`](https://github.com/Vinay-Umrethe/heretic).
+
+---
 
 <div align="center">
 
