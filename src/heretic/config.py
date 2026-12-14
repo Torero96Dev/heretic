@@ -28,6 +28,46 @@ from pydantic_settings import (
 # exclude=True set in their field definitions if appropriate.
 
 
+def default_layer_module_targets() -> dict[str, list[str]]:
+    # Existing output projections, relative to each decoder layer.
+    return {
+        "attn.o_proj": [
+            "self_attn.o_proj",
+            "linear_attn.out_proj",
+            "self_attn.o_b_proj",
+            "conv.out_proj",
+            "self_attn.out_proj",
+        ],
+        "mlp.down_proj": [
+            "mlp.down_proj",
+            "mlp.experts.*.down_proj",
+            "mlp.shared_experts.down_proj",
+            "mlp.shared_expert.down_proj",
+            "block_sparse_moe.experts.*.w2",
+            "feed_forward.w2",
+            "feed_forward.experts.*.w2",
+            "shared_mlp.output_linear",
+            "moe.experts.*.output_linear",
+        ],
+    }
+
+
+def _validate_instance_name(value: str | None) -> str | None:
+    if value is None:
+        return value
+
+    if not value.strip():
+        raise ValueError("cannot be empty or whitespace")
+
+    if "." in value:
+        raise ValueError("'.' is not allowed")
+
+    if any(char.isspace() for char in value):
+        raise ValueError("whitespace is not allowed")
+
+    return value
+
+
 class QuantizationMethod(str, Enum):
     NONE = "none"
     BNB_4BIT = "bnb_4bit"
@@ -122,19 +162,7 @@ class ScorerConfig(BaseModel):
     @field_validator("instance_name")
     @classmethod
     def validate_instance_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
-
-        if not value.strip():
-            raise ValueError("cannot be empty or whitespace")
-
-        if "." in value:
-            raise ValueError("'.' is not allowed")
-
-        if any(char.isspace() for char in value):
-            raise ValueError("whitespace is not allowed")
-
-        return value
+        return _validate_instance_name(value)
 
 
 class ModifierConfig(BaseModel):
@@ -164,19 +192,55 @@ class ModifierConfig(BaseModel):
     @field_validator("instance_name")
     @classmethod
     def validate_instance_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
+        return _validate_instance_name(value)
 
-        if not value.strip():
-            raise ValueError("cannot be empty or whitespace")
 
-        if "." in value:
-            raise ValueError("'.' is not allowed")
+class ModelBackendConfig(BaseModel):
+    """
+    Configuration for a model backend plugin.
 
-        if any(char.isspace() for char in value):
-            raise ValueError("whitespace is not allowed")
+    TOML format:
+    model_backend = { plugin = "<plugin>" }
+    """
 
-        return value
+    plugin: str = Field(
+        default="heretic.backends.transformers.TransformersBackend",
+        description=(
+            "Backend plugin to load. Either a file path with class name "
+            "(`path/to/plugin.py:ClassName`) or a fully-qualified import path "
+            "(`module.submodule.ClassName`)."
+        ),
+    )
+
+
+class ModelHookConfig(BaseModel):
+    """
+    Configuration for a model hook plugin.
+
+    TOML format:
+    - { plugin = "<plugin>", instance_name = "<optional>" }
+    """
+
+    plugin: str = Field(
+        description=(
+            "Hook plugin to load. Either a file path with class name "
+            "(`path/to/plugin.py:ClassName`) or a fully-qualified import path "
+            "(`module.submodule.ClassName`)."
+        ),
+    )
+
+    instance_name: str | None = Field(
+        default=None,
+        description=(
+            "Optional name to distinguish multiple instances of the same hook class. "
+            "Instance-specific settings live under `[model_hook.<ClassName>_<instance_name>]`."
+        ),
+    )
+
+    @field_validator("instance_name")
+    @classmethod
+    def validate_instance_name(cls, value: str | None) -> str | None:
+        return _validate_instance_name(value)
 
 
 class BenchmarkSpecification(BaseModel):
@@ -268,6 +332,47 @@ class Settings(BaseSettings):
         default="auto",
         description="Device map to pass to Accelerate when loading the model.",
     )
+
+    model_backend: ModelBackendConfig | None = Field(
+        default=None,
+        description=(
+            "Model backend plugin config { plugin = <plugin> }. "
+            "Defaults to built-in Hugging Face Transformers backend when unset; "
+            "backend settings live under `[backend.<ClassName>]`."
+        ),
+    )
+
+    model_hooks: list[ModelHookConfig] = Field(
+        default_factory=list,
+        description=(
+            "Optional list of model hook plugin configs "
+            "{ plugin = <plugin>, instance_name = <optional> }. "
+            "Hook settings live under `[model_hook.<ClassName>]`."
+        ),
+    )
+
+    layer_module_targets: dict[str, list[str]] = Field(
+        default_factory=default_layer_module_targets,
+        description=(
+            "Complete set of modifiable module paths, grouped by component name. "
+            "Patterns use fnmatch syntax and are relative to each decoder layer."
+        ),
+    )
+
+    @field_validator("layer_module_targets")
+    @classmethod
+    def validate_layer_module_targets(
+        cls, value: dict[str, list[str]]
+    ) -> dict[str, list[str]]:
+        for component, patterns in value.items():
+            if not component.strip() or any(
+                not pattern.strip() for pattern in patterns
+            ):
+                raise ValueError(
+                    "layer_module_targets requires non-empty component names "
+                    "and non-empty patterns"
+                )
+        return value
 
     max_memory: dict[str, str] | None = Field(
         default=None,
@@ -554,6 +659,15 @@ class Settings(BaseSettings):
     upload_reproducibility_information: str | None = Field(
         default=None,
         description='Which reproducibility information to add to the Hugging Face repository: "full", "basic", "none", or unset to prompt the user.',
+    )
+
+    allow_external_reproduce: bool = Field(
+        default=False,
+        description=(
+            "Allow uploading reproducibility information and tagging the repository as reproducible "
+            "even when external (non-built-in) plugins are used."
+        ),
+        exclude=True,
     )
 
     upload_tags: list[str] = Field(
