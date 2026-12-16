@@ -13,6 +13,10 @@
 - **Adopted Upstream PRs:**
   - `p-e-w/heretic#515` — Configurable `[layer_module_targets]` in TOML.
   - `p-e-w/heretic#600` — 2D flattened MoE shared-expert activation capture & `chat_template_kwargs()`.
+  - `p-e-w/heretic#501` — Prevent CoT-skip rechecks from appending non-whitespace reasoning text.
+  - `p-e-w/heretic#518` — Exit non-zero when a predefined non-interactive `model_action` fails.
+  - `p-e-w/heretic#384` — Memory-efficient forward-hook residual fallback (`use_residual_hooks` opt-in + automatic fallback/latching).
+  - `Vinay-Umrethe/heretic#17` — Pooled looped-layer `get_module_io()` (enables ARA on looped models such as Dory) + post-hook residual count validation.
 - **Portable `reproduce/` Bundling:** Automatically copies external `.py` backend/hook/modifier plugins into `reproduce/plugins/`, warns on external imports, and resolves relative paths during `heretic --reproduce`.
 
 ### Installing with `UnslothBackend`
@@ -22,7 +26,7 @@
 ```bash
 pip install --upgrade --no-cache-dir unsloth "gguf>=0.10.0"
 pip install --no-deps git+https://github.com/Torero96Dev/heretic.git
-pip install --upgrade-strategy only-if-needed pydantic-settings optuna questionary rich tomli-w py-cpuinfo langdetect immutabledict
+pip install --upgrade-strategy only-if-needed pydantic-settings optuna questionary rich tomli-w py-cpuinfo langdetect immutabledict lm-eval
 ```
 
 ### Quick `config.toml` Examples
