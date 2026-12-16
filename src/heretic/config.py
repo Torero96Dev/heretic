@@ -389,6 +389,16 @@ class Settings(BaseSettings):
         ),
     )
 
+    use_residual_hooks: bool = Field(
+        default=False,
+        description=(
+            "Capture per-layer residual hidden states via forward hooks instead of "
+            "`output_hidden_states=True`. Reduces peak VRAM and supports architectures "
+            "that ignore `output_hidden_states`; note that the final layer is captured "
+            "pre-`model.norm`."
+        ),
+    )
+
     batch_size: NonNegativeInt = Field(
         default=0,  # auto
         description="Number of input sequences to process in parallel (0 = auto).",

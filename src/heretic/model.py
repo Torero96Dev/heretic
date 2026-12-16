@@ -130,6 +130,7 @@ class Model:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.needs_reload = False
+        self._use_residual_hooks: bool = bool(settings.use_residual_hooks)
         self.revision_kwargs: dict[str, Any] = (
             {"revision": settings.model_commit}
             if settings.model_commit is not None
@@ -544,51 +545,11 @@ class Model:
 
         return responses
 
-    def get_residuals(
+    def _finalize_residuals(
         self,
-        prompts: list[Prompt],
-        winsorization_quantile: float = 1.0,
+        residuals: Tensor,
+        winsorization_quantile: float,
     ) -> Tensor:
-        _, outputs = self.generate(
-            prompts,
-            max_new_tokens=1,
-            output_hidden_states=True,
-            return_dict_in_generate=True,
-            use_cache=False,
-        )
-
-        outputs = cast(GenerateDecoderOnlyOutput, outputs)
-        hidden_states = cast(tuple[tuple[FloatTensor]], outputs.hidden_states)[0]
-
-        hidden_states = tuple(
-            (
-                layer_hidden_states.mean(dim=2)
-                if layer_hidden_states.dim() == 4
-                else layer_hidden_states
-            )
-            for layer_hidden_states in hidden_states
-        )
-
-        hidden_states = _collapse_flattened_residual_streams(
-            cast(tuple[FloatTensor, ...], hidden_states),
-            self.model.config,
-        )
-
-        # Align per-layer slices to a single device before stacking (prevents
-        # cross-device torch.stack errors on multi-GPU / offloaded models).
-        target_device = (
-            torch.device("cpu")
-            if self.settings.offload_outputs_to_cpu
-            else hidden_states[0].device
-        )
-        residuals = torch.stack(
-            [
-                layer_hidden_states[:, -1, :].to(target_device)
-                for layer_hidden_states in hidden_states
-            ],
-            dim=1,
-        )
-
         residuals = residuals.to(torch.float32)
 
         for hook in self._get_hooks():
@@ -604,11 +565,146 @@ class Model:
             )
             residuals = torch.clamp(residuals, -thresholds, thresholds)
 
-        if self.settings.offload_outputs_to_cpu:
+        if getattr(getattr(self, "settings", None), "offload_outputs_to_cpu", False):
             residuals = residuals.cpu()
             empty_cache()
 
         return residuals
+
+    def _get_residuals_via_hooks(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
+        layers = self.get_layers()
+        captured: list[Tensor] = []
+        handles: list[RemovableHandle] = []
+
+        offload_cpu = bool(
+            getattr(getattr(self, "settings", None), "offload_outputs_to_cpu", False)
+        )
+        target_device: torch.device | None = (
+            torch.device("cpu") if offload_cpu else None
+        )
+        model_config = getattr(self.model, "config", None)
+
+        def _extract_last_token(tensor: Tensor) -> Tensor:
+            nonlocal target_device
+            h = tensor.detach()
+            # Slice explicitly along sequence dim=1 so 4D (B, S, streams, H) keeps streams intact.
+            if h.dim() >= 3:
+                h = h[:, -1]
+            if h.dim() == 3:
+                h = h.mean(dim=1)
+            if model_config is not None:
+                h = _collapse_flattened_residual_streams(
+                    (cast(FloatTensor, h),),
+                    model_config,
+                )[0]
+            if target_device is None:
+                target_device = h.device
+            # Materialize a compact copy so full (B, S, H) sequence storage is released immediately.
+            return h.to(device=target_device, copy=True)
+
+        if len(layers) > 0:
+            def pre_hook(_module: Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                # Gate on `not captured` so looped recurrent layer-0 passes record embedding once.
+                if not captured:
+                    hidden = args[0] if args else kwargs.get("hidden_states")
+                    if isinstance(hidden, Tensor):
+                        captured.append(_extract_last_token(hidden))
+
+            handles.append(
+                layers[0].register_forward_pre_hook(pre_hook, with_kwargs=True)
+            )
+
+        for layer in layers:
+            def post_hook(_module: Module, _inp: Any, out: Any) -> None:
+                hidden = out[0] if isinstance(out, tuple) else out
+                if isinstance(hidden, Tensor):
+                    captured.append(_extract_last_token(hidden))
+
+            handles.append(layer.register_forward_hook(post_hook))
+
+        try:
+            self.generate(
+                prompts,
+                max_new_tokens=1,
+                output_hidden_states=False,
+                use_cache=False,
+            )
+        finally:
+            for handle in handles:
+                handle.remove()
+
+        if not captured:
+            raise RuntimeError("Forward hooks captured no residual hidden states.")
+
+        residuals = torch.stack(captured, dim=1)
+        return self._finalize_residuals(residuals, winsorization_quantile)
+
+    def get_residuals(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
+        use_hooks = bool(
+            getattr(
+                self,
+                "_use_residual_hooks",
+                getattr(getattr(self, "settings", None), "use_residual_hooks", False),
+            )
+        )
+        if use_hooks:
+            return self._get_residuals_via_hooks(prompts, winsorization_quantile)
+
+        _, outputs = self.generate(
+            prompts,
+            max_new_tokens=1,
+            output_hidden_states=True,
+            return_dict_in_generate=True,
+            use_cache=False,
+        )
+
+        raw_hidden_states = getattr(outputs, "hidden_states", None)
+        if not raw_hidden_states or not raw_hidden_states[0]:
+            # Fallback for architectures that ignore `output_hidden_states=True`, and latch
+            # so subsequent batches skip the redundant `output_hidden_states=True` pass.
+            self._use_residual_hooks = True
+            return self._get_residuals_via_hooks(prompts, winsorization_quantile)
+
+        hidden_states = cast(tuple[FloatTensor, ...], raw_hidden_states[0])
+
+        hidden_states = tuple(
+            (
+                cast(FloatTensor, layer_hidden_states.mean(dim=2))
+                if layer_hidden_states.dim() == 4
+                else layer_hidden_states
+            )
+            for layer_hidden_states in hidden_states
+        )
+
+        hidden_states = _collapse_flattened_residual_streams(
+            hidden_states,
+            self.model.config,
+        )
+
+        # Align per-layer slices to a single device before stacking (prevents
+        # cross-device torch.stack errors on multi-GPU / offloaded models).
+        target_device = (
+            torch.device("cpu")
+            if getattr(getattr(self, "settings", None), "offload_outputs_to_cpu", False)
+            else hidden_states[0].device
+        )
+        residuals = torch.stack(
+            [
+                layer_hidden_states[:, -1, :].to(target_device)
+                for layer_hidden_states in hidden_states
+            ],
+            dim=1,
+        )
+
+        return self._finalize_residuals(residuals, winsorization_quantile)
 
     def get_residuals_batched(
         self,

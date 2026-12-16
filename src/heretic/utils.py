@@ -490,6 +490,8 @@ def _sanitize_settings_dict_for_reproduce(settings: Settings) -> dict[str, Any]:
         dumped.pop("model_hooks", None)
     if settings.layer_module_targets == default_layer_module_targets():
         dumped.pop("layer_module_targets", None)
+    if not settings.use_residual_hooks:
+        dumped.pop("use_residual_hooks", None)
     return dumped
 
 
