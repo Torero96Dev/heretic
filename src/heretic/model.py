@@ -555,6 +555,15 @@ class Model:
         for hook in self._get_hooks():
             residuals = hook.transform_residuals(self, residuals)
 
+        expected_states = len(self.get_layers()) + 1
+        if residuals.shape[1] != expected_states:
+            raise NotImplementedError(
+                f"The model produced {residuals.shape[1]} hidden states, but "
+                f"{expected_states} were expected (embeddings plus one per layer). "
+                "Models that invoke layers more than once per forward pass require "
+                "a ModelHook.transform_residuals() mapping for residual-based operations."
+            )
+
         if 0 <= winsorization_quantile < 1:
             abs_residuals = torch.abs(residuals)
             thresholds = torch.quantile(
@@ -757,7 +766,11 @@ class Model:
         self,
         prompts: list[Prompt],
     ) -> ModuleIO:
-        module_io: ModuleIO = []
+        # Pre-allocate one dict per layer so hooks can run out-of-order or loop
+        # multiple times across a forward pass (e.g., Dory recurrent blocks).
+        module_io_lists: list[dict[str, dict[int, list[tuple[Tensor, Tensor]]]]] = [
+            {} for _ in self.get_layers()
+        ]
 
         inputs = self._tokenize_prompts(prompts)
         input_ids = cast(Tensor, inputs["input_ids"])
@@ -767,40 +780,34 @@ class Model:
             layer_index: int,
             component: str,
             module_index: int,
-        ) -> Callable[[Module, tuple[Tensor, ...], Tensor], None]:
+        ) -> Callable[[Module, tuple[Tensor, ...], Tensor | tuple[Any, ...]], None]:
             def hook(
                 module: Module,
                 hook_inputs: tuple[Tensor, ...],
-                outputs: Tensor,
+                outputs: Tensor | tuple[Any, ...],
             ) -> None:
-                if len(module_io) == layer_index:
-                    module_io.append({})
-
-                assert len(module_io) == layer_index + 1
-
-                if component not in module_io[layer_index]:
-                    module_io[layer_index][component] = {}
-
-                assert module_index not in module_io[layer_index][component]
+                component_map = module_io_lists[layer_index].setdefault(component, {})
+                invocation_list = component_map.setdefault(module_index, [])
+                out_tensor = cast(
+                    Tensor, outputs[0] if isinstance(outputs, tuple) else outputs
+                )
 
                 inp = (
                     _select_final_token_activations(
                         hook_inputs[0], batch_size, sequence_length
                     )
                     .detach()
-                    .clone()
-                    .cpu()
+                    .to(device="cpu", copy=True)
                 )
                 out = (
                     _select_final_token_activations(
-                        outputs, batch_size, sequence_length
+                        out_tensor, batch_size, sequence_length
                     )
                     .detach()
-                    .clone()
-                    .cpu()
+                    .to(device="cpu", copy=True)
                 )
 
-                module_io[layer_index][component][module_index] = (inp, out)
+                invocation_list.append((inp, out))
 
             return hook
 
@@ -824,6 +831,21 @@ class Model:
         finally:
             for hook_handle in hook_handles:
                 hook_handle.remove()
+
+        module_io: ModuleIO = [
+            {
+                component: {
+                    module_index: (
+                        torch.cat([pair[0] for pair in pairs], dim=0),
+                        torch.cat([pair[1] for pair in pairs], dim=0),
+                    )
+                    for module_index, pairs in modules.items()
+                    if pairs
+                }
+                for component, modules in layer_data.items()
+            }
+            for layer_data in module_io_lists
+        ]
 
         return module_io
 

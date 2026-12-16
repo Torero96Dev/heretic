@@ -136,7 +136,16 @@ class ResidualHookTests(unittest.TestCase):
                 return True
 
             def transform_residuals(self, model_wrapper: Model, residuals: Tensor) -> Tensor:
-                return residuals * 2.0
+                assert residuals.shape[1] == 4
+                collapsed = torch.stack(
+                    [
+                        residuals[:, 0],
+                        0.5 * (residuals[:, 1] + residuals[:, 3]),
+                        residuals[:, 2],
+                    ],
+                    dim=1,
+                )
+                return collapsed * 2.0
 
         layers = nn.ModuleList([_DummyLayer(1.0), _DummyLayer(2.0)])
         settings = _make_settings(use_residual_hooks=True)
@@ -152,10 +161,29 @@ class ResidualHookTests(unittest.TestCase):
 
         wrapper.generate = fake_looped_kwargs_generate  # type: ignore[method-assign]
         res = wrapper.get_residuals([])
-        # Embedding recorded ONCE (not twice on loop 2) + 3 layer executions = 4 states total.
-        self.assertEqual(res.shape, (2, 4, 4))
+        # Embedding recorded ONCE (not twice on loop 2) + 3 layer executions -> collapsed to 3 states.
+        self.assertEqual(res.shape, (2, 3, 4))
         self.assertTrue(torch.allclose(res[:, 0, :], torch.full((2, 4), 2.0)))
-        self.assertTrue(torch.allclose(res[:, 3, :], torch.full((2, 4), 10.0)))
+        self.assertTrue(torch.allclose(res[:, 1, :], torch.full((2, 4), 7.0)))
+        self.assertTrue(torch.allclose(res[:, 2, :], torch.full((2, 4), 8.0)))
+
+    def test_unmapped_looped_layers_rejected_via_hooks(self) -> None:
+        layers = nn.ModuleList([_DummyLayer(1.0), _DummyLayer(2.0)])
+        settings = _make_settings(use_residual_hooks=True)
+        wrapper = _make_hook_wrapper(settings, layers, hooks=[])
+
+        def fake_looped_kwargs_generate(prompts, **kwargs):
+            h = torch.ones((2, 3, 4), dtype=torch.float32)
+            h = layers[0](hidden_states=h)
+            h = layers[1](hidden_states=h)
+            layers[0](hidden_states=h)
+            return None, SimpleNamespace()
+
+        wrapper.generate = fake_looped_kwargs_generate  # type: ignore[method-assign]
+        with self.assertRaisesRegex(
+            NotImplementedError, "4 hidden states, but 3 were expected"
+        ):
+            wrapper.get_residuals([])
 
     def test_in_hook_slice_releases_storage_and_handles_4d_streams(self) -> None:
         layers = nn.ModuleList([_DummyLayer(0.0)])
